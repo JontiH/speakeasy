@@ -1,5 +1,9 @@
+import os
 import subprocess
+import tempfile
+import time
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from speakeasy import output
@@ -81,6 +85,40 @@ class YdotoolTimeout(LinuxPaths):
         self.assertEqual(seen, [7])
 
 
+class StaleDaemon(LinuxPaths):
+    def refresh(self, age_h, out=None):
+        with tempfile.TemporaryDirectory() as d:
+            sock = Path(d) / "sock"
+            sock.touch()
+            then = time.time() - age_h * 3600
+            os.utime(sock, (then, then))
+            run, calls = fake_run([])
+            with mock.patch.object(output.subprocess, "run", run), \
+                    mock.patch.object(output, "YDOTOOL_SOCKET", sock), \
+                    mock.patch.object(output, "mark"):
+                output._refresh_stale_ydotoold(out or {})
+        return calls
+
+    def test_old_daemon_is_restarted(self):
+        self.assertEqual(self.refresh(13), ["systemctl"])
+
+    def test_young_daemon_is_left_alone(self):
+        self.assertEqual(self.refresh(1), [])
+
+    def test_limit_can_be_turned_off(self):
+        self.assertEqual(self.refresh(100, {"ydotoold_max_age_h": 0}), [])
+
+    def test_no_restart_when_restarts_are_off(self):
+        self.assertEqual(self.refresh(100, {"restart_ydotoold": False}), [])
+
+    def test_missing_socket_is_ignored(self):
+        run, calls = fake_run([])
+        with mock.patch.object(output.subprocess, "run", run), \
+                mock.patch.object(output, "YDOTOOL_SOCKET", Path("/nonexistent/socket")):
+            output._refresh_stale_ydotoold({})
+        self.assertEqual(calls, [])
+
+
 class EmitLog(LinuxPaths):
     OUT = {"mode": "type_text", "press_enter": True, "enter_only_in": ["oc | "],
            "paste_in": ["gnome-terminal"], "paste_enter_delay_ms": 0,
@@ -94,6 +132,7 @@ class EmitLog(LinuxPaths):
                 mock.patch.object(output, "focused_window", side_effect=windows), \
                 mock.patch.object(output, "mark", marks.append), \
                 mock.patch.object(output, "notify"), \
+                mock.patch.object(output, "YDOTOOL_SOCKET", Path("/nonexistent/socket")), \
                 mock.patch.object(output.time, "sleep"):
             output.emit({"output": out or self.OUT}, text)
         return marks
