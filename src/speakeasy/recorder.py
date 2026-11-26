@@ -90,6 +90,16 @@ def is_recording() -> bool:
     return False
 
 
+def ended_by_itself() -> bool:
+    """ffmpeg hit max_seconds and exited, leaving a recording nobody stopped.
+
+    Stop and cancel always move or delete the file, so one with no live
+    ffmpeg behind it is unprocessed audio.
+    """
+    return (recording_pid() is None and WAV_FILE.exists()
+            and WAV_FILE.stat().st_size >= 1024)
+
+
 def start(cfg: dict) -> None:
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     WAV_FILE.unlink(missing_ok=True)

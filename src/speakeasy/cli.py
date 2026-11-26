@@ -156,7 +156,7 @@ def main(argv: list[str] | None = None) -> None:
         compare(cfg, Path(args.compare))
     elif args.info:
         show_info(cfg)
-    elif recorder.is_recording():
+    elif recorder.is_recording() or recorder.ended_by_itself():
         stop_and_transcribe(cfg)
     else:
         start(cfg)
