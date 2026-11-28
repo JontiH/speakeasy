@@ -164,6 +164,20 @@ class EmitLog(LinuxPaths):
         self.assertIn("pasted", marks)
         self.assertIn("enter sent", marks)
 
+    def test_stale_daemon_is_restarted_after_the_text_is_sent(self):
+        events = []
+        with mock.patch.object(output, "_refresh_stale_ydotoold", lambda out: events.append("refresh")):
+            marks = []
+            run, _ = fake_run([completed()] * 3)
+            with mock.patch.object(output.subprocess, "run", run), \
+                    mock.patch.object(output, "focused_window", side_effect=[self.TERMINAL] * 2), \
+                    mock.patch.object(output, "mark", lambda m: events.append(m)), \
+                    mock.patch.object(output, "notify"), \
+                    mock.patch.object(output.time, "sleep"):
+                output.emit({"output": self.OUT}, "hi")
+        self.assertEqual(events[-1], "refresh")
+        self.assertLess(events.index("enter sent"), events.index("refresh"))
+
     def test_wl_clipboard_retries_are_bounded(self):
         windows = [self.CLIPBOARD] * (output.WL_CLIPBOARD_RETRIES + 1)
         marks = self.emit(windows)

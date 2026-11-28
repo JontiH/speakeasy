@@ -102,7 +102,7 @@ ydotool_timeout_s = 3
 # After a timeout, restart the ydotoold user service. Paste and Enter are then
 # retried once; typed text is not, so it can't be inserted twice.
 restart_ydotoold = true
-# Also restart it before pasting or typing when it has been running longer than
+# Also restart it after a dictation when it has been running longer than
 # this many hours, since a long-lived daemon can drop keys silently. 0 turns it off.
 ydotoold_max_age_h = 12
 # Notifications for recording / transcribing / done:

@@ -44,7 +44,9 @@ def _restart_ydotoold() -> bool:
 def _refresh_stale_ydotoold(out: dict) -> None:
     # A long-running ydotoold wedges: it accepts the paste, drops it without
     # an error, and only the next call blocks. The socket is created at daemon
-    # start, so its mtime is the daemon's age.
+    # start, so its mtime is the daemon's age. Runs after the text is sent:
+    # GNOME drops the first keys from a fresh daemon's new device, so a restart
+    # needs to happen well before the next dictation.
     max_age_h = out.get("ydotoold_max_age_h", 12)
     if not max_age_h or not out.get("restart_ydotoold", True):
         return
@@ -54,13 +56,8 @@ def _refresh_stale_ydotoold(out: dict) -> None:
         return
     if age_s <= max_age_h * 3600:
         return
-    mark(f"ydotoold up {age_s / 3600:.0f}h, restarting before use")
-    if not _restart_ydotoold():
-        return
-    for _ in range(20):
-        if YDOTOOL_SOCKET.exists():
-            return
-        time.sleep(0.05)
+    mark(f"ydotoold up {age_s / 3600:.0f}h, restarting after this dictation")
+    _restart_ydotoold()
 
 
 def _run_ydotool(cmd: list[str], out: dict, timeout: float, stdin: bytes | None = None,
@@ -172,10 +169,16 @@ def emit(cfg: dict, text: str) -> None:
         mark("modifiers still held after 2 s")
     enter_only_in = out.get("enter_only_in", [])
     paste_in = out.get("paste_in", [])
+    try:
+        _send(out, text, enter_only_in, paste_in)
+    finally:
+        _refresh_stale_ydotoold(out)
+
+
+def _send(out: dict, text: str, enter_only_in: list, paste_in: list) -> None:
     win = _focused_window_after_copy() if enter_only_in or paste_in else None
     mark(f"focused window: {win}")
     paste = window_matches(win, paste_in, ("wm_class", "app_id"))
-    _refresh_stale_ydotoold(out)
     ok = press_keys(out.get("paste_keys", "ctrl+shift+v"), out) if paste else type_text(text, out)
     mark(("pasted" if paste else "typed") + ("" if ok else " FAILED"))
     if not ok:
