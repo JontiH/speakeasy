@@ -63,7 +63,7 @@ backend = "pulse"
 device = "default"
 # Safety cap so a forgotten recording can't run forever. Recording stops at
 # the cap; the next hotkey press then transcribes what was captured.
-max_seconds = 1800
+max_seconds = 600
 
 [hotkeys]
 # GNOME shortcut syntax. `./speakeasy --setup` binds these; re-run it after
