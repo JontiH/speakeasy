@@ -102,6 +102,14 @@ ydotool_timeout_s = 3
 # After a timeout, restart the ydotoold user service. Paste and Enter are then
 # retried once; typed text is not, so it can't be inserted twice.
 restart_ydotoold = true
+# Watch ydotoold's virtual keyboard during each call. A wedged daemon can
+# accept a paste and send nothing. With no key events within
+# check_keys_wait_ms the call counts as failed: with restart_ydotoold on, the
+# daemon is restarted and the call retried once; otherwise you get the
+# "typing failed" notification. Needs read access to /dev/input (the input
+# group); skipped otherwise.
+check_keys_sent = true
+check_keys_wait_ms = 300
 # Also restart it after a dictation when it has been running longer than
 # this many hours, since a long-lived daemon can drop keys silently. 0 turns it off.
 ydotoold_max_age_h = 12

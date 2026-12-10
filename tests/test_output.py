@@ -17,15 +17,17 @@ def timed_out(*args, **kwargs):
     raise subprocess.TimeoutExpired(args[0], kwargs["timeout"])
 
 
-def fake_run(ydotool_results):
+def fake_run(ydotool_results, restart_code=0):
     """subprocess.run stand-in: ydotool calls pop from the list, systemctl succeeds."""
     calls = []
     results = list(ydotool_results)
 
     def run(cmd, **kwargs):
-        calls.append(cmd[0])
         if cmd[0] == "systemctl":
-            return completed()
+            action = cmd[2] if cmd[2] != "kill" else f"kill {cmd[4]}"
+            calls.append(f"systemctl {action}")
+            return completed(restart_code if action == "restart" else 0)
+        calls.append(cmd[0])
         result = results.pop(0)
         return result(cmd, **kwargs) if callable(result) else result
 
@@ -39,6 +41,189 @@ class LinuxPaths(unittest.TestCase):
         patcher = mock.patch.object(output, "WINDOWS", False)
         patcher.start()
         self.addCleanup(patcher.stop)
+
+
+_patches = []
+
+
+def setUpModule():
+    # Keep tests off the real ydotoold device and out of the post-restart wait.
+    for p in (mock.patch.object(output, "ydotoold_device", return_value=None),
+              mock.patch.object(output, "_wait_for_ydotoold")):
+        p.start()
+        _patches.append(p)
+
+
+def tearDownModule():
+    for p in _patches:
+        p.stop()
+
+
+class FakeWatch:
+    """KeyWatch stand-in. Each attempt pops what saw_events returns: a bool
+    for every check, or a tuple for the in-window check then the frozen one."""
+
+    def __init__(self, seen):
+        self.seen = list(seen)
+        self.waits = []
+
+    def open(self, out):
+        if not out.get("check_keys_sent", True):
+            return None
+        seen = self.seen.pop(0)
+        results = list(seen) if isinstance(seen, tuple) else [seen, seen]
+        watch = mock.Mock()
+        watch.saw_events.side_effect = lambda wait_s: results.pop(0)
+        return watch
+
+
+class KeyCheck(LinuxPaths):
+    STOP = "systemctl kill STOP"
+
+    def call(self, fn, ydotool_results, seen, out=None, text="ctrl+shift+v", restart_code=0):
+        run, calls = fake_run(ydotool_results, restart_code)
+        marks = []
+        with mock.patch.object(output.subprocess, "run", run), \
+                mock.patch.object(output.KeyWatch, "open", FakeWatch(seen).open), \
+                mock.patch.object(output, "_wait_for_ydotoold", lambda: calls.append("wait")), \
+                mock.patch.object(output, "mark", marks.append):
+            return fn(text, out or {}), calls, marks
+
+    def test_keys_seen_is_success(self):
+        ok, calls, _ = self.call(output.press_keys, [completed()], [True])
+        self.assertTrue(ok)
+        self.assertEqual(calls, ["ydotool"])
+
+    def test_silent_paste_freezes_restarts_waits_and_retries(self):
+        ok, calls, marks = self.call(output.press_keys, [completed(), completed()], [False, True])
+        self.assertTrue(ok)
+        self.assertEqual(calls, ["ydotool", self.STOP, "systemctl restart", "wait", "ydotool"])
+        self.assertIn("ydotoold emitted no keys", marks)
+
+    def test_late_events_are_not_pasted_twice(self):
+        ok, calls, marks = self.call(output.press_keys, [completed()], [(False, True)])
+        self.assertTrue(ok)
+        self.assertEqual(calls, ["ydotool", self.STOP, "systemctl kill CONT"])
+        self.assertIn("ydotoold emitted late", marks)
+
+    def test_silent_typing_is_retried_since_nothing_was_typed(self):
+        ok, calls, _ = self.call(output.type_text, [completed(), completed()], [False, True], text="hi")
+        self.assertTrue(ok)
+        self.assertEqual(calls, ["ydotool", self.STOP, "systemctl restart", "wait", "ydotool"])
+
+    def test_silent_retry_fails_without_another_restart(self):
+        ok, calls, _ = self.call(output.press_keys, [completed(), completed()], [False, False])
+        self.assertFalse(ok)
+        self.assertEqual(calls, ["ydotool", self.STOP, "systemctl restart", "wait", "ydotool"])
+
+    def test_typing_timeout_after_some_keys_is_not_retried(self):
+        ok, calls, _ = self.call(output.type_text, [timed_out], [True], text="hi")
+        self.assertFalse(ok)
+        self.assertEqual(calls, ["ydotool", "systemctl restart"])
+
+    def test_combo_timeout_after_keys_went_out_is_not_repeated(self):
+        ok, calls, _ = self.call(output.press_keys, [timed_out], [True])
+        self.assertTrue(ok)
+        self.assertEqual(calls, ["ydotool", "systemctl restart"])
+
+    def test_typing_timeout_with_no_keys_is_retried(self):
+        ok, calls, _ = self.call(output.type_text, [timed_out, completed()], [False, True], text="hi")
+        self.assertTrue(ok)
+        self.assertEqual(calls, ["ydotool", self.STOP, "systemctl restart", "wait", "ydotool"])
+
+    def test_failed_restart_resumes_the_frozen_daemon(self):
+        ok, calls, _ = self.call(output.press_keys, [completed()], [False], restart_code=1)
+        self.assertFalse(ok)
+        self.assertEqual(calls, ["ydotool", self.STOP, "systemctl restart", "systemctl kill CONT"])
+
+    def test_nonzero_exit_does_not_restart(self):
+        ok, calls, _ = self.call(output.press_keys, [completed(1)], [True])
+        self.assertFalse(ok)
+        self.assertEqual(calls, ["ydotool"])
+
+    def test_silent_paste_without_restart_fails_and_never_freezes(self):
+        ok, calls, _ = self.call(output.press_keys, [completed()], [False], {"restart_ydotoold": False})
+        self.assertFalse(ok)
+        self.assertEqual(calls, ["ydotool"])
+
+    def test_check_can_be_turned_off(self):
+        ok, calls, _ = self.call(output.press_keys, [completed()], [], {"check_keys_sent": False})
+        self.assertTrue(ok)
+        self.assertEqual(calls, ["ydotool"])
+
+
+@unittest.skipIf(os.name == "nt", "evdev is Linux only")
+class WatchOpen(LinuxPaths):
+    def test_unreadable_device_is_skipped(self):
+        marks = []
+        with mock.patch.object(output, "ydotoold_device", return_value=Path("/dev/input/event8")), \
+                mock.patch.object(output.os, "open", side_effect=PermissionError(13, "Permission denied")), \
+                mock.patch.object(output, "mark", marks.append):
+            self.assertIsNone(output.KeyWatch.open({}))
+        self.assertEqual(marks, ["can't watch /dev/input/event8: Permission denied"])
+
+    def test_vanished_device_counts_as_sent(self):
+        r, w = os.pipe()
+        os.write(w, b"x")
+        watch = output.KeyWatch(r)
+        try:
+            with mock.patch.object(output.os, "read", side_effect=OSError(19, "No such device")):
+                self.assertTrue(watch.saw_events(0))
+        finally:
+            watch.close()
+            os.close(w)
+
+
+class DeviceLookup(LinuxPaths):
+    DEVICES = (
+        'I: Bus=0011\nN: Name="AT Translated Set 2 keyboard"\nH: Handlers=sysrq kbd event3 leds\n\n'
+        'I: Bus=0003\nN: Name="ydotoold virtual device"\nH: Handlers=sysrq rfkill kbd mouse3 event8 \n\n'
+    )
+
+    def lookup(self, text):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "devices"
+            path.write_text(text)
+            with mock.patch.object(output, "INPUT_DEVICES", path):
+                # setUpModule stubs the lookup; call the real one.
+                return _real_ydotoold_device()
+
+    def test_finds_event_node(self):
+        self.assertEqual(self.lookup(self.DEVICES), Path("/dev/input/event8"))
+
+    def test_missing_device(self):
+        self.assertIsNone(self.lookup(self.DEVICES.split("\n\n")[0]))
+
+    def test_newest_of_several_daemons_wins(self):
+        newer = 'N: Name="ydotoold virtual device"\nH: Handlers=kbd event21\n\n'
+        self.assertEqual(self.lookup(self.DEVICES + newer), Path("/dev/input/event21"))
+
+    def test_match_without_event_handler(self):
+        self.assertIsNone(self.lookup('N: Name="ydotoold virtual device"\nH: Handlers=kbd mouse3\n'))
+
+    def test_undecodable_name_does_not_raise(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "devices"
+            path.write_bytes(b'N: Name="\xff\xfe"\n\n' + self.DEVICES.encode())
+            with mock.patch.object(output, "INPUT_DEVICES", path):
+                self.assertEqual(_real_ydotoold_device(), Path("/dev/input/event8"))
+
+
+@unittest.skipIf(os.name == "nt", "select() needs sockets on Windows")
+class RealWatch(LinuxPaths):
+    def test_reads_events_from_the_device(self):
+        r, w = os.pipe()
+        watch = output.KeyWatch(r)
+        try:
+            self.assertFalse(watch.saw_events(0.01))
+            os.write(w, b"\0" * 24)
+            self.assertTrue(watch.saw_events(0.01))
+        finally:
+            watch.close()
+            os.close(w)
+
+
+_real_ydotoold_device = output.ydotoold_device
 
 
 class YdotoolTimeout(LinuxPaths):
@@ -55,12 +240,12 @@ class YdotoolTimeout(LinuxPaths):
     def test_timeout_restarts_and_retries_keys(self):
         ok, calls = self.press([timed_out, completed()])
         self.assertTrue(ok)
-        self.assertEqual(calls, ["ydotool", "systemctl", "ydotool"])
+        self.assertEqual(calls, ["ydotool", "systemctl restart", "ydotool"])
 
     def test_retry_that_also_times_out_fails(self):
         ok, calls = self.press([timed_out, timed_out])
         self.assertFalse(ok)
-        self.assertEqual(calls, ["ydotool", "systemctl", "ydotool"])
+        self.assertEqual(calls, ["ydotool", "systemctl restart", "ydotool"])
 
     def test_restart_can_be_turned_off(self):
         ok, calls = self.press([timed_out], {"restart_ydotoold": False})
@@ -71,7 +256,7 @@ class YdotoolTimeout(LinuxPaths):
         run, calls = fake_run([timed_out])
         with mock.patch.object(output.subprocess, "run", run):
             self.assertFalse(output.type_text("hello", {}))
-        self.assertEqual(calls, ["ydotool", "systemctl"])
+        self.assertEqual(calls, ["ydotool", "systemctl restart"])
 
     def test_typing_timeout_grows_with_text(self):
         seen = []
@@ -100,7 +285,7 @@ class StaleDaemon(LinuxPaths):
         return calls
 
     def test_old_daemon_is_restarted(self):
-        self.assertEqual(self.refresh(13), ["systemctl"])
+        self.assertEqual(self.refresh(13), ["systemctl restart"])
 
     def test_young_daemon_is_left_alone(self):
         self.assertEqual(self.refresh(1), [])

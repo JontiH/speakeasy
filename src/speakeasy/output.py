@@ -10,6 +10,7 @@ from __future__ import annotations
 import ast
 import json
 import os
+import select
 import subprocess
 import sys
 import time
@@ -60,25 +61,142 @@ def _refresh_stale_ydotoold(out: dict) -> None:
     _restart_ydotoold()
 
 
-def _run_ydotool(cmd: list[str], out: dict, timeout: float, stdin: bytes | None = None,
-                 retry: bool = False) -> bool:
-    # A hung ydotoold accepts clients but never types, so ydotool blocks
-    # forever. Kill the call at the deadline and optionally restart the
-    # daemon. Typing isn't retried: it may have got partway and would repeat.
-    def attempt() -> bool | None:
+INPUT_DEVICES = Path("/proc/bus/input/devices")
+YDOTOOLD_DEVICE_NAME = "ydotoold virtual device"
+
+
+def ydotoold_device() -> Path | None:
+    """The /dev/input node of ydotoold's virtual keyboard, if it exists."""
+    try:
+        blocks = INPUT_DEVICES.read_text(errors="replace").split("\n\n")
+    except OSError:
+        return None
+    # Keep the last match: during a restart the newest device is the one
+    # whose daemon owns the socket.
+    node = None
+    for block in blocks:
+        if f'Name="{YDOTOOLD_DEVICE_NAME}"' not in block:
+            continue
+        for line in block.splitlines():
+            if line.startswith("H: Handlers="):
+                node = next((h for h in line.split("=", 1)[1].split() if h.startswith("event")), node)
+    return Path("/dev/input") / node if node else None
+
+
+class KeyWatch:
+    """Reads ydotoold's device to tell whether a ydotool call emitted anything.
+
+    A wedged ydotoold accepts a call and exits 0 but sends no events, which
+    is otherwise indistinguishable from a paste that worked.
+    """
+
+    def __init__(self, fd: int):
+        self.fd = fd
+
+    @classmethod
+    def open(cls, out: dict) -> KeyWatch | None:
+        if not out.get("check_keys_sent", True):
+            return None
+        device = ydotoold_device()
+        if device is None:
+            return None
         try:
-            return subprocess.run(cmd, input=stdin, capture_output=True, check=False,
-                                  timeout=timeout).returncode == 0
-        except subprocess.TimeoutExpired:
-            mark(f"ydotool timed out after {timeout:.1f}s")
+            return cls(os.open(device, os.O_RDONLY | os.O_NONBLOCK))
+        except OSError as e:
+            mark(f"can't watch {device}: {e.strerror}")
             return None
 
-    result = attempt()
-    if result is not None:
-        return result
-    if not out.get("restart_ydotoold", True) or not _restart_ydotoold():
+    def saw_events(self, wait_s: float) -> bool:
+        # Any event counts, including SYN_DROPPED after a long type overflows
+        # the kernel's per-client buffer.
+        ready, _, _ = select.select([self.fd], [], [], wait_s)
+        if not ready:
+            return False
+        try:
+            return bool(os.read(self.fd, 4096))
+        except OSError:
+            # The device vanished mid-call. Unknown, so count it as sent
+            # rather than risk typing the text twice.
+            return True
+
+    def close(self) -> None:
+        os.close(self.fd)
+
+
+def _wait_for_ydotoold(timeout_s: float = 2.0) -> None:
+    # GNOME drops the first keys from a device it hasn't registered yet.
+    deadline = time.monotonic() + timeout_s
+    while ydotoold_device() is None and time.monotonic() < deadline:
+        time.sleep(0.05)
+    time.sleep(0.4)
+
+
+def _signal_ydotoold(signal: str) -> None:
+    try:
+        subprocess.run(["systemctl", "--user", "kill", "-s", signal, "ydotoold"],
+                       capture_output=True, check=False, timeout=5)
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        pass
+
+
+def _attempt(cmd: list[str], out: dict, timeout: float, stdin: bytes | None,
+             can_restart: bool) -> tuple[bool | None, bool | None]:
+    """(ydotool exit ok, None on timeout; events seen, None when unwatched)."""
+    watch = KeyWatch.open(out)
+    try:
+        try:
+            ok = subprocess.run(cmd, input=stdin, capture_output=True, check=False,
+                                timeout=timeout).returncode == 0
+        except subprocess.TimeoutExpired:
+            mark(f"ydotool timed out after {timeout:.1f}s")
+            ok = None
+        if watch is None or ok is False:
+            return ok, None
+        sent = watch.saw_events(out.get("check_keys_wait_ms", 300) / 1000)
+        if not sent and can_restart:
+            # A slow daemon could still emit between this check and the
+            # restart, and the retry would then paste twice. Freeze it and
+            # look once more; the restart sends SIGCONT along with SIGTERM.
+            _signal_ydotoold("STOP")
+            if watch.saw_events(0):
+                mark("ydotoold emitted late")
+                _signal_ydotoold("CONT")
+                sent = True
+        if ok and not sent:
+            mark("ydotoold emitted no keys")
+        return ok, sent
+    finally:
+        if watch is not None:
+            watch.close()
+
+
+def _run_ydotool(cmd: list[str], out: dict, timeout: float, stdin: bytes | None = None,
+                 retry: bool = False) -> bool:
+    # A hung ydotoold either blocks ydotool forever or accepts the call and
+    # drops it. Kill the call at the deadline, watch the device for events,
+    # and on either failure restart the daemon. `retry` marks calls that are
+    # safe to repeat blind (key combos); with a watch, anything is retried
+    # only when no events went out, so partial typing never repeats.
+    can_restart = bool(out.get("restart_ydotoold", True))
+    ok, sent = _attempt(cmd, out, timeout, stdin, can_restart)
+    if ok and sent is not False:
+        return True
+    if ok is False:
         return False
-    return bool(retry and attempt())
+    if not can_restart:
+        return False
+    if not _restart_ydotoold():
+        if sent is False:
+            _signal_ydotoold("CONT")
+        return False
+    if sent is True:
+        # Timed out after the events went out: a combo is done, typing may be partial.
+        return retry
+    if not (retry or sent is False):
+        return False
+    _wait_for_ydotoold()
+    ok, sent = _attempt(cmd, out, timeout, stdin, can_restart=False)
+    return bool(ok and sent is not False)
 
 
 def type_text(text: str, out: dict) -> bool:

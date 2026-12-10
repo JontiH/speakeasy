@@ -174,6 +174,16 @@ one in first, detects the mic and binds hotkeys. Machine-specific values
   on expiry `output.restart_ydotoold` restarts the user service and retries
   paste/Enter once. The timing log shows `ydotool timed out` and
   `restarting ydotoold`.
+- It can also accept a call, exit 0 and send nothing. `output.check_keys_sent`
+  opens its virtual keyboard (`/dev/input/eventN`, found by name in
+  `/proc/bus/input/devices`) around each call; with no events within
+  `check_keys_wait_ms` it freezes the daemon (SIGSTOP) and looks once more,
+  so a late emission isn't pasted twice (`ydotoold emitted late`). Otherwise
+  the log shows `ydotoold emitted no keys`, then a restart and one retry.
+  Typing is retried only when no events went out. This proves ydotoold sent
+  events, not that GNOME took them. Text that starts with a character
+  ydotool 0.1.8 can't map (é, ’, emoji) also sends nothing and takes the
+  restart path.
 
 ## Testing without disturbing the owner
 
