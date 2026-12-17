@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from speakeasy import output
+from speakeasy import config, history, output
 
 
 def completed(code=0):
@@ -329,6 +329,25 @@ class EmitLog(LinuxPaths):
         self.assertEqual([m for m in marks if not m.startswith("focused")],
                          ["copied (exit 0)", "pasted", "waiting 0 ms before Enter", "enter sent"])
         self.assertTrue(marks[-1].startswith("focused window after Enter"))
+
+    def history_output(self, windows, out=None):
+        history.begin({"history": {"enabled": True}})
+        self.addCleanup(config.capture_marks, None)
+        self.emit(windows, out)
+        recorded, history._run = history._run["output"], None
+        return recorded
+
+    def test_history_gets_how_the_text_was_sent(self):
+        recorded = self.history_output([self.TERMINAL, self.TERMINAL])
+        self.assertEqual((recorded["method"], recorded["sent"], recorded["enter"]), ("paste", True, "sent"))
+        self.assertEqual(recorded["window"], self.TERMINAL)
+        self.assertEqual(recorded["window_after"], self.TERMINAL)
+        self.assertEqual(recorded["copy_exit"], 0)
+
+    def test_history_gets_why_enter_was_skipped(self):
+        bash = {"wm_class": "gnome-terminal-server", "title": "bash", "app_id": ""}
+        recorded = self.history_output([bash])
+        self.assertEqual((recorded["method"], recorded["enter"]), ("paste", "skipped"))
 
     def test_enter_waits_longer_after_a_long_paste(self):
         out = {**self.OUT, "paste_enter_delay_ms": 150, "paste_enter_delay_per_char_ms": 0.1}

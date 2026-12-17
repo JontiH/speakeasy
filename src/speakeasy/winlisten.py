@@ -283,7 +283,7 @@ class Listener:
                     else:
                         cli.start(cfg)
                 elif action == "cancel":
-                    cli.cancel()
+                    cli.cancel(cfg)
             except BaseException as exc:  # keep the listener alive whatever happens
                 mark(f"{action} failed: {type(exc).__name__}: {exc}")
                 traceback.print_exc()

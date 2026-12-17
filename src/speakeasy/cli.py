@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import argparse
 import time
+import traceback
 import wave
 from pathlib import Path
 
-from . import config, engines, notify as notify_mod, output, recorder, worker
+from . import config, engines, history, notify as notify_mod, output, recorder, worker
+from .text import clean
 from .config import LAST_WAV, WAV_FILE, mark
 from .notify import notify
 
@@ -19,35 +21,60 @@ def start(cfg: dict) -> None:
 
 
 def stop_and_transcribe(cfg: dict) -> None:
+    history.begin(cfg)
+    outcome = "error"
+    try:
+        outcome = _transcribe_recording(cfg)
+    except BaseException as exc:  # SystemExit and Ctrl+C too: the run still gets recorded
+        history.note(error=f"{type(exc).__name__}: {exc}", traceback=traceback.format_exc())
+        raise
+    finally:
+        history.finish(cfg, outcome)
+
+
+def _transcribe_recording(cfg: dict) -> str:
+    """Stop, transcribe and type the recording. Returns the outcome for the history log."""
+    history.note(ended_by_itself=recorder.ended_by_itself())
     recorder.stop()
     mark("recording stopped")
+    history.stamp("stopped")
     notify_mod.cue("stop")
     if not WAV_FILE.exists() or WAV_FILE.stat().st_size < 1024:
         notify("no audio captured", final=True)
-        return
+        return "no_audio"
+    history.note(wav=str(WAV_FILE))  # replaced by last.wav below; kept if transcription crashes
 
     notify("transcribing...")
-    text = worker.transcribe(WAV_FILE)
-    if text is None:
+    detail = worker.transcribe_detail(WAV_FILE)
+    if detail is None:
         mark("worker unavailable, transcribing in-process")
-        text = engines.transcribe(cfg, WAV_FILE)
+        raw = engines.transcribe_raw(cfg, WAV_FILE)
+        detail = {"text": clean(cfg, raw), "raw": raw, "path": "in-process"}
+    text = detail["text"]
     WAV_FILE.replace(LAST_WAV)
     mark(f"transcribed ({engines.engine_name(cfg)}, {len(text)} chars)")
+    history.stamp("transcribed")
+    history.note(wav=str(LAST_WAV), raw=detail.get("raw"), text=text.strip(), transcription={
+        k: detail[k] for k in ("path", "chunks", "took_s", "worker", "events") if detail.get(k) is not None})
 
     text = text.strip()
     if not text:
         notify("(no speech detected)", final=True)
-        return
+        return "no_speech"
     out = cfg["output"]
     if out.get("trailing_space", True) and not out.get("press_enter", False):
         text += " "
     output.emit(cfg, text)
+    history.stamp("emitted")
     notify(f"done: {text.strip()[:60]}", final=True)
+    return "ok"
 
 
-def cancel() -> None:
+def cancel(cfg: dict) -> None:
     if recorder.cancel():
         mark("cancelled")
+        history.begin(cfg)
+        history.finish(cfg, "cancelled")
         notify("cancelled, recording discarded", final=True)
     else:
         notify("nothing to cancel", final=True)
@@ -88,6 +115,13 @@ def show_info(cfg: dict) -> None:
     print(f"mic:            {mic}")
     print(f"output:         {out['mode']}, press_enter={out.get('press_enter', False)}")
     print(f"keep loaded:    {cfg.get('keep_loaded_minutes', 0)} min")
+    if history.enabled(cfg):
+        month = history.history_dir(cfg) / (time.strftime("%Y-%m") + ".jsonl")
+        count = sum(1 for _ in month.open(encoding="utf-8")) if month.exists() else 0
+        audio = ", with audio" if cfg["history"].get("audio") else ""
+        print(f"history:        {history.history_dir(cfg)} ({count} this month{audio})")
+    else:
+        print("history:        off")
     print(f"worker:         {'running' if config.WORKER_SOCKET.exists() else 'not running'}")
     if config.WINDOWS:
         from . import winlisten
@@ -149,7 +183,7 @@ def main(argv: list[str] | None = None) -> None:
     elif args.stop_worker:
         print("stopped" if worker.stop() else "no worker running")
     elif args.cancel:
-        cancel()
+        cancel(cfg)
     elif args.download:
         engines.download_all(cfg)
     elif args.compare:

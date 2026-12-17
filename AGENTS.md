@@ -51,6 +51,7 @@ OpenCode desktop app (`opencode.exe`, title "OpenCode").
   - `streaming.py`: chunked transcription during recording.
   - `worker.py`: the background process that keeps the model loaded.
   - `text.py`: replacements and filler removal.
+  - `history.py`: the durable per-dictation log (see "History log").
   - `output.py`: clipboard, ydotool typing/paste, Enter gating.
   - `notify.py`: notifications.
   - `setup.py`: `--setup`: personal config, mic detection, hotkeys.
@@ -158,6 +159,33 @@ one in first, detects the mic and binds hotkeys. Machine-specific values
 - **Timing log:** `$XDG_RUNTIME_DIR/speakeasy/timing.log`, one line per
   step, worker lines prefixed `worker:`. Check it first when something is
   slow or falls back.
+
+## History log
+
+`[history] enabled` (personal config) writes one JSON line per dictation to
+`~/.local/share/speakeasy/history/YYYY-MM.jsonl` (Windows:
+`%LOCALAPPDATA%\speakeasy\history`; `history.dir` overrides). Files are 0600.
+It outlives logout, unlike `timing.log`, and exists to find misheard words,
+slow runs and failed pastes over weeks. `history.audio = true` also copies each
+recording to `audio/<id>.wav` (about 2 MB a minute) so other models can be run
+on real speech.
+
+Fields: `text` (what was sent), `raw` (the engine's text before replacements
+and filler removal), `outcome` (`ok`, `no_speech`, `no_audio`, `cancelled`,
+`error`), `audio` (seconds, `peak_db`, `rms_db`, `active_pct` = share of 100 ms
+windows above -45 dBFS, `clipped_pct`), `transcription` (`path` is `streamed`,
+`worker-whole` or `in-process`; per-chunk `audio_s` and `took_s`; worker age
+and RSS; streamer problems), `timing` (`wait_s` is from the stop press to the
+text being sent), `output` (paste or type, focused window before and after,
+Enter result), `flags` (derived from the timing-log lines, e.g.
+`ydotool_timeout`, `no_keys`, `wl_clipboard_focus`, `worker_fallback`,
+`not_streamed`), `settings`, `system` (load, free memory, battery, power
+profile, ydotoold age and state) and `events` (that run's timing-log lines).
+
+The record is written after the text is delivered, so it adds no wait, and a
+failed write only goes to `timing.log`. Quick looks:
+`jq -c 'select(.flags|length>0)|{ts,flags}'` for trouble, and
+`jq -r 'select(.raw!=.text)|[.raw,.text]|@tsv'` for what cleanup changed.
 
 ## ydotool on Ubuntu (0.1.8, not 1.x)
 

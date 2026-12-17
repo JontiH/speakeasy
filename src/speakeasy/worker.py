@@ -16,9 +16,10 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
-from . import config, engines, recorder
+from . import config, engines, history, recorder
 from .config import WINDOWS, WORKER_LOCK, WORKER_LOG, WORKER_SOCKET, mark
 from .streaming import Streamer
 from .text import clean
@@ -27,6 +28,9 @@ if WINDOWS:
     from . import win32
 else:
     import fcntl
+
+
+_started = time.time()
 
 
 def _connect(timeout: float) -> tuple[socket.socket, str]:
@@ -119,14 +123,20 @@ def ensure_running(cfg: dict) -> None:
                              start_new_session=True)
 
 
-def transcribe(wav: Path) -> str | None:
+def transcribe_detail(wav: Path) -> dict | None:
+    """The worker's reply: "text" (cleaned), and for the history log "raw", "path", "chunks"."""
     if not WORKER_SOCKET.exists():
         return None
     resp = request({"cmd": "transcribe", "wav": str(wav)}, timeout=120)
     if resp is None or "error" in resp:
         mark(f"worker failed: {resp}")
         return None
-    return resp["text"]
+    return resp
+
+
+def transcribe(wav: Path) -> str | None:
+    resp = transcribe_detail(wav)
+    return None if resp is None else resp["text"]
 
 
 def stop() -> bool:
@@ -135,6 +145,8 @@ def stop() -> bool:
 
 def serve() -> None:
     config.set_role("worker: ")
+    global _started
+    _started = time.time()
     lock = _take_lock()
     if lock is None:
         return
@@ -199,14 +211,21 @@ def _handle(conn: socket.socket, streamer: Streamer, token: str = "") -> bool:
             return False
         # Re-read so config edits apply without restarting the worker.
         cfg, wav = config.load(), Path(req["wav"])
+        began = time.time()
         try:
-            streamed = streamer.finish(wav)
+            raw = streamer.finish(wav)
         except Exception as exc:
-            streamed = None
+            raw = None
             mark(f"stream finish failed: {type(exc).__name__}: {exc}")
-        text = clean(cfg, streamed) if streamed is not None else engines.transcribe(cfg, wav)
+        events = list(streamer.events)
+        path, chunks = ("streamed", streamer.chunks) if raw is not None else ("worker-whole", [])
+        if raw is None:
+            raw = engines.transcribe_raw(cfg, wav)
+        text = clean(cfg, raw)
         mark(f"transcribed ({len(text)} chars)")
-        reply = {"text": text}
+        reply = {"text": text, "raw": raw, "path": path, "chunks": chunks, "events": events,
+                 "took_s": round(time.time() - began, 2),
+                 "worker": {"age_s": round(time.time() - _started), "rss_mb": history.rss_mb()}}
     except Exception as exc:
         reply = {"error": f"{type(exc).__name__}: {exc}"}
     conn.sendall(json.dumps(reply).encode() + b"\n")

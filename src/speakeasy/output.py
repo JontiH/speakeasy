@@ -16,6 +16,7 @@ import sys
 import time
 from pathlib import Path
 
+from . import history
 from .config import WINDOWS, mark
 from .notify import notify
 
@@ -278,7 +279,9 @@ def emit(cfg: dict, text: str) -> None:
         sys.stdout.write(text)
         return
     # Every other mode copies too, so a failed type never loses the text.
-    mark(f"copied (exit {copy(text)})")
+    copied = copy(text)
+    mark(f"copied (exit {copied})")
+    history.output(mode=mode, copy_exit=copied)
     if mode == "clipboard":
         return
 
@@ -299,14 +302,17 @@ def _send(out: dict, text: str, enter_only_in: list, paste_in: list) -> None:
     paste = window_matches(win, paste_in, ("wm_class", "app_id"))
     ok = press_keys(out.get("paste_keys", "ctrl+shift+v"), out) if paste else type_text(text, out)
     mark(("pasted" if paste else "typed") + ("" if ok else " FAILED"))
+    history.output(window=win, method="paste" if paste else "type", sent=bool(ok), chars=len(text))
     if not ok:
         notify("typing failed, text is on the clipboard", important=True)
         return
     if not out.get("press_enter", False):
         mark("enter off (press_enter=false)")
+        history.output(enter="off")
         return
     if enter_only_in and not window_matches(win, enter_only_in, ("title", "wm_class", "app_id")):
         mark("enter skipped: window doesn't match enter_only_in")
+        history.output(enter="skipped")
         notify("not sent: focused window isn't in enter_only_in", final=True)
         return
     if paste:
@@ -314,10 +320,14 @@ def _send(out: dict, text: str, enter_only_in: list, paste_in: list) -> None:
         # Enter can land before the pasted text, and a long paste takes longer.
         delay_ms = out.get("paste_enter_delay_ms", 150) + len(text) * out.get("paste_enter_delay_per_char_ms", 0.1)
         mark(f"waiting {delay_ms:.0f} ms before Enter")
+        history.output(enter_delay_ms=round(delay_ms))
         time.sleep(delay_ms / 1000)
     sent = press_keys("Enter", out)
     mark("enter sent" if sent else "enter FAILED")
+    history.output(enter="sent" if sent else "failed")
     # Read after Enter so the check adds no delay before it.
-    mark(f"focused window after Enter: {focused_window()}")
+    after = focused_window()
+    mark(f"focused window after Enter: {after}")
+    history.output(window_after=after)
     if not sent:
         notify("Enter not sent, text is in the window", important=True)

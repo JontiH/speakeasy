@@ -119,10 +119,14 @@ def preload(cfg: dict) -> None:
     LOADERS[engine_name(cfg)](cfg)
 
 
+def transcribe_raw(cfg: dict, wav: Path) -> str:
+    with MODEL_LOCK:
+        return ENGINES[engine_name(cfg)](cfg, wav)
+
+
 def transcribe(cfg: dict, wav: Path) -> str:
     """Whole-file transcription, cleaned up."""
-    with MODEL_LOCK:
-        return clean(cfg, ENGINES[engine_name(cfg)](cfg, wav))
+    return clean(cfg, transcribe_raw(cfg, wav))
 
 
 def download_all(cfg: dict) -> None:

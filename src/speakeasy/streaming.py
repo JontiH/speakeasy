@@ -48,6 +48,12 @@ class Streamer:
         self.recognize = recognize
         self.pid = None
         self.active = False
+        self.events: list[str] = []
+
+    def problem(self, message: str) -> None:
+        """Mark a failure or fallback, and keep it for the history log."""
+        mark(message)
+        self.events.append(message)
 
     def start(self, pid: int, cfg: dict) -> None:
         self.pid = pid
@@ -57,6 +63,14 @@ class Streamer:
         self.offset = 0
         self.pending = np.zeros(0, dtype=np.int16)
         self.texts: list[str] = []
+        self.events = []
+        self.chunks: list[dict] = []  # audio seconds and recognition time of each piece, for the history log
+
+    def transcribe_piece(self, samples: np.ndarray, tail: bool = False) -> None:
+        began = time.time()
+        self.texts.append(self.recognize(self.cfg, samples))
+        chunk = {"audio_s": round(len(samples) / SAMPLE_RATE, 1), "took_s": round(time.time() - began, 2)}
+        self.chunks.append({**chunk, "tail": True} if tail else chunk)
 
     def read_new(self) -> None:
         try:
@@ -94,7 +108,7 @@ class Streamer:
             hi = int((self.cfg["parakeet"].get("max_chunk_seconds", 20) - 2) * SAMPLE_RATE)
             while self.active and len(self.pending) >= hi:
                 cut = quietest_cut(self.pending, hi // 2, hi)
-                self.texts.append(self.recognize(self.cfg, self.pending[:cut]))
+                self.transcribe_piece(self.pending[:cut])
                 self.pending = self.pending[cut:]
                 mark(f"streamed chunk {len(self.texts)} ({cut / SAMPLE_RATE:.1f}s)")
 
@@ -102,15 +116,15 @@ class Streamer:
         """Raw text for the whole recording, or None if it wasn't streamed."""
         with MODEL_LOCK:
             if not self.active or wav != self.wav:
-                mark(f"not streamed (active={self.active})")
+                self.problem(f"not streamed (active={self.active})")
                 return None
             self.read_new()  # ffmpeg has exited, so this is the rest of the file
             done, self.active = self.active, False
             if not done or self.inode is None:
-                mark("not streamed (recording file changed)")
+                self.problem("not streamed (recording file changed)")
                 return None
             if len(self.pending) > SAMPLE_RATE // 5:
-                self.texts.append(self.recognize(self.cfg, self.pending))
+                self.transcribe_piece(self.pending, tail=True)
             mark(f"streamed tail ({len(self.pending) / SAMPLE_RATE:.1f}s, {len(self.texts)} chunks)")
             return " ".join(t.strip() for t in self.texts if t.strip())
 
@@ -121,4 +135,4 @@ class Streamer:
                 self.poll()
             except Exception as exc:  # the stop request falls back to the whole file
                 self.active = False
-                mark(f"stream error: {type(exc).__name__}: {exc}")
+                self.problem(f"stream error: {type(exc).__name__}: {exc}")

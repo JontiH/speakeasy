@@ -116,6 +116,11 @@ Things you're likely to change:
 - `[cleanup] fillers`: words to drop, like "um" and "uh".
 - `[output]`: where to press Enter, where to paste instead of type.
 - `[hotkeys]`: re-run `./speakeasy --setup` after changing them.
+- `[history]`: off by default. When on, every dictation is logged as one JSON
+  line in `~/.local/share/speakeasy/history/` (Windows:
+  `%LOCALAPPDATA%\speakeasy\history`), with the raw and cleaned text, timings,
+  the focused window and what happened when pasting. It holds everything you
+  dictate and never leaves the machine.
 
 ## How it works
 

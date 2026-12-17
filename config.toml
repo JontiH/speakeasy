@@ -55,6 +55,20 @@ vocabulary = ["opencode", "ydotool", "Anthropic", "Claude"]
 # after them. Whole words only, case-insensitive. Empty list = keep everything.
 fillers = ["um", "umm", "uh", "uhm", "uhh", "hmm", "hm", "erm", "er", "ah", "mm"]
 
+[history]
+# One JSON line per dictation, kept across logouts: raw and cleaned text, timings,
+# audio levels, the focused window, how the text was sent and the machine's
+# load. For finding misheard words, slow runs and failed pastes later. It holds
+# everything you dictate, so it's off by default; turn it on in your personal
+# config.
+enabled = false
+# Where the monthly .jsonl files go. "" = ~/.local/share/speakeasy/history
+# (Windows: %LOCALAPPDATA%\speakeasy\history).
+dir = ""
+# Also keep each recording as a WAV in <dir>/audio (about 2 MB a minute), so
+# other models can be run on your real speech.
+audio = false
+
 [audio]
 # ffmpeg capture backend: "pulse" (PipeWire/PulseAudio) or "alsa".
 backend = "pulse"

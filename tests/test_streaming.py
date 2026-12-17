@@ -80,6 +80,14 @@ class StreamerTest(unittest.TestCase):
         self.assertTrue(all(n <= 18 * SAMPLE_RATE for n in self.chunks))
         self.assertLess(self.chunks[-1], 18 * SAMPLE_RATE)
 
+    def test_chunks_are_described_for_the_history_log(self):
+        rng = np.random.default_rng(6)
+        s = self.record(np.concatenate([speech(14, rng), silence(0.4), speech(14, rng)]))
+        s.finish(self.wav)
+        self.assertEqual(len(s.chunks), len(self.chunks))
+        self.assertEqual([c.get("tail", False) for c in s.chunks], [False] * (len(s.chunks) - 1) + [True])
+        self.assertAlmostEqual(sum(c["audio_s"] for c in s.chunks), 28.4, delta=0.3)
+
     def test_short_recording_is_one_tail(self):
         s = self.record(speech(5, np.random.default_rng(2)))
         self.assertEqual(self.chunks, [])
@@ -96,6 +104,19 @@ class StreamerTest(unittest.TestCase):
         s = self.record(speech(5, np.random.default_rng(4)))
         self.wav.unlink()
         self.wav.write_bytes(FFMPEG_HEADER + silence(1).tobytes())
+        self.assertIsNone(s.finish(self.wav))
+        self.assertEqual(s.events, ["not streamed (recording file changed)"])
+
+    def test_a_failing_engine_is_kept_for_the_history_log(self):
+        def broken(cfg, samples):
+            raise RuntimeError("model gone")
+
+        s = Streamer(self.wav, lambda: self.pid, lambda: CFG, broken)
+        self.wav.write_bytes(FFMPEG_HEADER + speech(25, np.random.default_rng(7)).tobytes())
+        with mock.patch.object(streaming.time, "sleep", side_effect=[None, StopIteration]):
+            with self.assertRaises(StopIteration):
+                s.run()
+        self.assertEqual(s.events, ["stream error: RuntimeError: model gone"])
         self.assertIsNone(s.finish(self.wav))
 
     def test_whisper_engine_is_not_streamed(self):
