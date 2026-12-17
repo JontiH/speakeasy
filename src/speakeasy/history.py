@@ -5,7 +5,14 @@ how the text was sent and the machine's state, so misheard words, slow runs
 and failed pastes can be studied afterwards. timing.log lives on a tmpfs and
 only has the steps; this is the durable version.
 
-Nothing here may break a dictation: begin/note/finish swallow every error.
+It must never slow or break a dictation, so the hotkey process does the least
+it can, after the text is sent: finish() copies the recording and writes what
+it already knows into a spool folder, then starts a detached, low-priority
+`speakeasy --log-history` process for the rest (audio stats, system probes,
+appending the line). The copy matters on Windows, where a file another process
+has open can't be replaced, so the writer must never hold last.wav. A spool
+entry the writer never got to is picked up by the next one. Every public
+function here swallows its errors.
 """
 from __future__ import annotations
 
@@ -54,6 +61,10 @@ def history_dir(cfg: dict) -> Path:
     return Path(custom).expanduser() if custom else config.HISTORY_DIR
 
 
+def spool_dir(cfg: dict) -> Path:
+    return history_dir(cfg) / ".spool"
+
+
 def begin(cfg: dict) -> None:
     """Start collecting for one dictation. Call at the top of the flow."""
     global _run
@@ -72,6 +83,28 @@ def note(**fields) -> None:
         _run.update(fields)
 
 
+def note_call(name: str, fn) -> None:
+    """note(name=fn()), but only runs fn when history is on, and never raises."""
+    if _run is None:
+        return
+    try:
+        _run[name] = fn()
+    except Exception:
+        pass
+
+
+def note_transcription(detail: dict) -> None:
+    """Keep the worker reply's raw text and details for the record."""
+    if _run is None:
+        return
+    try:
+        _run["raw"] = detail.get("raw")
+        _run["transcription"] = {k: detail[k] for k in ("path", "chunks", "took_s", "worker", "events")
+                                 if detail.get(k) is not None}
+    except Exception:
+        pass
+
+
 def output(**fields) -> None:
     """Details of how the text reached the focused window."""
     if _run is not None:
@@ -85,49 +118,65 @@ def stamp(name: str) -> None:
 
 
 def finish(cfg: dict, outcome: str) -> None:
-    """Write the record. Run it after the text is delivered: it costs ~50 ms."""
+    """Queue the record and start the process that writes it. Returns in a few ms."""
     global _run
     run, _run = _run, None
     config.capture_marks(None)
     if run is None:
         return
     try:
-        _append(cfg, _record(cfg, run, outcome))
+        began = time.perf_counter()
+        payload = _payload(cfg, run, outcome)
+        folder = spool_dir(cfg)
+        _private_dir(history_dir(cfg))
+        _private_dir(folder)
+        payload["has_wav"] = _spool_wav(run.get("wav"), folder / f"{payload['id']}.wav")
+        payload["queue_ms"] = round((time.perf_counter() - began) * 1000, 2)
+        tmp = folder / f"{payload['id']}.tmp"
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, default=str), encoding="utf-8")
+        tmp.chmod(0o600)
+        tmp.replace(folder / f"{payload['id']}.json")  # the writer never sees a half-written file
+        _spawn_writer(cfg)
+        mark(f"history queued in {(time.perf_counter() - began) * 1000:.1f} ms")
     except Exception as exc:
-        mark(f"history write failed: {type(exc).__name__}: {exc}")
+        mark(f"history queue failed: {type(exc).__name__}: {exc}")
 
 
-def _record(cfg: dict, run: dict, outcome: str) -> dict:
+def _payload(cfg: dict, run: dict, outcome: str) -> dict:
     now = time.time()
-    rid = time.strftime("%Y%m%d-%H%M%S", time.localtime(now)) + "-" + secrets.token_hex(2)
-    events, stamps = run["events"], run["stamps"]
-    wav = run.get("wav")
-    audio = audio_stats(Path(wav)) if wav else None
-    if audio is not None and cfg.get("history", {}).get("audio", False):
-        audio["file"] = _keep_audio(cfg, Path(wav), rid)
-    lines = events + ((run.get("transcription") or {}).get("events") or [])
-    # Window lines carry titles, which can say anything ("Fix FAILED deploys").
-    lines = [line for line in lines if "focused window" not in line]
-    flags = sorted({flag for line in lines for needle, flag in FLAGS if needle in line})
+    # Sorts by time to the microsecond, so the writer appends in dictation order.
+    rid = f"{time.strftime('%Y%m%d-%H%M%S', time.localtime(now))}-{int(now * 1e6) % 1000000:06d}-{secrets.token_hex(2)}"
+    stamps = run["stamps"]
     return {
         "v": 1,
         "id": rid,
         "ts": datetime.fromtimestamp(now).astimezone().isoformat(timespec="seconds"),
+        "finished": now,
         "outcome": outcome,
         "ended_by_itself": run.get("ended_by_itself"),
         "error": run.get("error"),
         "traceback": run.get("traceback"),
         "text": run.get("text"),
         "raw": run.get("raw"),
-        "audio": audio,
         "transcription": run.get("transcription"),
         "timing": _timing(stamps, config.elapsed()),
         "output": run["output"] or None,
-        "flags": flags,
         "settings": _settings(cfg),
-        "system": system_state(),
-        "events": events,
+        "events": run["events"],
+        "history_dir": str(history_dir(cfg)),
+        "keep_audio": bool(cfg.get("history", {}).get("audio", False)),
     }
+
+
+def _spool_wav(wav: str | None, dest: Path) -> bool:
+    if not wav:
+        return False
+    try:
+        shutil.copyfile(wav, dest)
+        dest.chmod(0o600)
+        return True
+    except OSError:
+        return False
 
 
 def _timing(stamps: dict, total: float) -> dict:
@@ -154,8 +203,127 @@ def _settings(cfg: dict) -> dict:
         "stream": section.get("stream"),
         "output_mode": out.get("mode"),
         "press_enter": out.get("press_enter"),
-        "commit": _git_commit(),
     }
+
+
+def _private_dir(path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    try:
+        path.chmod(0o700)
+    except OSError:
+        pass
+
+
+def _spawn_writer(cfg: dict) -> None:
+    cmd, env = config.self_command("--log-history", str(spool_dir(cfg)), console=False)
+    kwargs: dict = dict(env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if config.WINDOWS:
+        from . import win32
+
+        kwargs["creationflags"] = win32.detached_flags() | win32.BELOW_NORMAL_PRIORITY_CLASS
+    else:
+        kwargs["start_new_session"] = True
+    subprocess.Popen(cmd, **kwargs)
+
+
+# --- the detached writer: everything below runs in `speakeasy --log-history` ---
+
+
+def run_detached(spool: Path) -> None:
+    """Entry point of `speakeasy --log-history`."""
+    config.set_role("history: ")
+    if hasattr(os, "nice"):
+        try:
+            os.nice(10)  # never compete with the next dictation
+        except OSError:
+            pass
+    drain(spool)
+
+
+def drain(spool: Path) -> None:
+    """Turn every spooled payload into a history line. One writer at a time."""
+    from .worker import release_lock, take_lock
+
+    for _ in range(3):
+        lock = take_lock(spool / ".lock")
+        if lock is None:
+            return  # a writer is running and will see new files
+        try:
+            for path in sorted(spool.glob("*.json")):
+                _drain_one(path)
+        finally:
+            release_lock(lock)
+        if not any(spool.glob("*.json")):  # one may have landed as the lock was released
+            return
+
+
+def _drain_one(path: Path) -> None:
+    began = time.perf_counter()
+    payload: dict = {}
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        record = _finalize(payload, path)
+        _append(Path(payload["history_dir"]), payload["finished"], record)
+        path.with_suffix(".wav").unlink(missing_ok=True)  # still here when the audio isn't kept
+        path.unlink()
+        mark(f"history written in {(time.perf_counter() - began) * 1000:.0f} ms")
+    except Exception as exc:
+        mark(f"history write failed: {type(exc).__name__}: {exc}")
+        try:
+            path.replace(path.with_suffix(".failed"))  # kept with its .wav for a look, not retried
+        except OSError:
+            pass
+
+
+def _finalize(payload: dict, path: Path) -> dict:
+    """The slow half of the record: audio, system state, code version."""
+    events = payload["events"]
+    lines = events + ((payload.get("transcription") or {}).get("events") or [])
+    # Window lines carry titles, which can say anything ("Fix FAILED deploys").
+    lines = [line for line in lines if "focused window" not in line]
+    flags = sorted({flag for line in lines for needle, flag in FLAGS if needle in line})
+    return {
+        "v": payload["v"],
+        "id": payload["id"],
+        "ts": payload["ts"],
+        "outcome": payload["outcome"],
+        "ended_by_itself": payload["ended_by_itself"],
+        "error": payload["error"],
+        "traceback": payload["traceback"],
+        "text": payload["text"],
+        "raw": payload["raw"],
+        "audio": _audio(payload, path.with_suffix(".wav")),
+        "transcription": payload["transcription"],
+        "timing": payload["timing"],
+        "output": payload["output"],
+        "flags": flags,
+        "queue_ms": payload.get("queue_ms"),
+        "settings": {**payload["settings"], "commit": _git_commit()},
+        "system": system_state(),
+        "events": events,
+    }
+
+
+def _audio(payload: dict, wav: Path) -> dict | None:
+    if not payload.get("has_wav"):
+        return None
+    stats = audio_stats(wav)
+    if stats is not None and payload.get("keep_audio"):
+        folder = Path(payload["history_dir"]) / "audio"
+        _private_dir(folder)
+        dest = folder / f"{payload['id']}.wav"
+        os.replace(wav, dest)  # same disk as the spool, so a rename, not a copy
+        stats["file"] = str(dest.relative_to(folder.parent))
+    return stats
+
+
+def _append(folder: Path, finished: float, record: dict) -> None:
+    _private_dir(folder)
+    path = folder / (time.strftime("%Y-%m", time.localtime(finished)) + ".jsonl")
+    line = json.dumps(record, ensure_ascii=False, default=str) + "\n"
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8", newline="\n") as fh:
+        fh.write(line)
 
 
 def _git_commit() -> str | None:
@@ -202,14 +370,6 @@ def audio_stats(path: Path) -> dict | None:
         "active_pct": active,
         "clipped_pct": round(float((np.abs(x) >= 0.999).mean()) * 100, 3),
     }
-
-
-def _keep_audio(cfg: dict, wav: Path, rid: str) -> str | None:
-    folder = history_dir(cfg) / "audio"
-    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
-    dest = folder / f"{rid}.wav"
-    shutil.copyfile(wav, dest)
-    return str(dest.relative_to(history_dir(cfg)))
 
 
 def rss_mb() -> int | None:
@@ -271,13 +431,3 @@ def system_state() -> dict:
         state["ydotoold_device"] = out_mod.ydotoold_device() is not None
         state["ydotoold_state"] = _command("systemctl", "--user", "is-active", "ydotoold")
     return {k: v for k, v in state.items() if v is not None}
-
-
-def _append(cfg: dict, record: dict) -> None:
-    folder = history_dir(cfg)
-    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
-    path = folder / (time.strftime("%Y-%m") + ".jsonl")
-    line = json.dumps(record, ensure_ascii=False, default=str) + "\n"
-    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-    with os.fdopen(fd, "a", encoding="utf-8", newline="\n") as fh:
-        fh.write(line)

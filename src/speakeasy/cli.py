@@ -34,7 +34,7 @@ def stop_and_transcribe(cfg: dict) -> None:
 
 def _transcribe_recording(cfg: dict) -> str:
     """Stop, transcribe and type the recording. Returns the outcome for the history log."""
-    history.note(ended_by_itself=recorder.ended_by_itself())
+    history.note_call("ended_by_itself", recorder.ended_by_itself)
     recorder.stop()
     mark("recording stopped")
     history.stamp("stopped")
@@ -54,8 +54,8 @@ def _transcribe_recording(cfg: dict) -> str:
     WAV_FILE.replace(LAST_WAV)
     mark(f"transcribed ({engines.engine_name(cfg)}, {len(text)} chars)")
     history.stamp("transcribed")
-    history.note(wav=str(LAST_WAV), raw=detail.get("raw"), text=text.strip(), transcription={
-        k: detail[k] for k in ("path", "chunks", "took_s", "worker", "events") if detail.get(k) is not None})
+    history.note(wav=str(LAST_WAV), text=text.strip())
+    history.note_transcription(detail)
 
     text = text.strip()
     if not text:
@@ -73,9 +73,9 @@ def _transcribe_recording(cfg: dict) -> str:
 def cancel(cfg: dict) -> None:
     if recorder.cancel():
         mark("cancelled")
+        notify("cancelled, recording discarded", final=True)
         history.begin(cfg)
         history.finish(cfg, "cancelled")
-        notify("cancelled, recording discarded", final=True)
     else:
         notify("nothing to cancel", final=True)
 
@@ -119,7 +119,10 @@ def show_info(cfg: dict) -> None:
         month = history.history_dir(cfg) / (time.strftime("%Y-%m") + ".jsonl")
         count = sum(1 for _ in month.open(encoding="utf-8")) if month.exists() else 0
         audio = ", with audio" if cfg["history"].get("audio") else ""
-        print(f"history:        {history.history_dir(cfg)} ({count} this month{audio})")
+        spool = history.spool_dir(cfg)
+        stuck = [f"{len(list(spool.glob(pattern)))} {label}" for pattern, label in (("*.json", "queued"), ("*.failed", "failed"))
+                 if list(spool.glob(pattern))]
+        print(f"history:        {history.history_dir(cfg)} ({count} this month{audio}{''.join(', ' + s for s in stuck)})")
     else:
         print("history:        off")
     print(f"worker:         {'running' if config.WORKER_SOCKET.exists() else 'not running'}")
@@ -158,6 +161,7 @@ def main(argv: list[str] | None = None) -> None:
     group.add_argument("-v", "--info", action="store_true", help="show engine, model, mic and status")
     group.add_argument("--stop-worker", action="store_true", help="unload the model now (needed after code changes)")
     group.add_argument("--serve", action="store_true", help=argparse.SUPPRESS)
+    group.add_argument("--log-history", metavar="SPOOL", help=argparse.SUPPRESS)
     if config.WINDOWS:
         group.add_argument("--listen", action="store_true",
                            help="run the tray icon that owns the hotkeys (Windows; --setup starts it at login)")
@@ -180,6 +184,8 @@ def main(argv: list[str] | None = None) -> None:
             print("stopped" if winlisten.stop() else "no listener running")
     elif args.serve:
         worker.serve()
+    elif args.log_history:
+        history.run_detached(Path(args.log_history))
     elif args.stop_worker:
         print("stopped" if worker.stop() else "no worker running")
     elif args.cancel:

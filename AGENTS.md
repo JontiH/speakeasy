@@ -179,12 +179,25 @@ and RSS; streamer problems), `timing` (`wait_s` is from the stop press to the
 text being sent), `output` (paste or type, focused window before and after,
 Enter result), `flags` (derived from the timing-log lines, e.g.
 `ydotool_timeout`, `no_keys`, `wl_clipboard_focus`, `worker_fallback`,
-`not_streamed`), `settings`, `system` (load, free memory, battery, power
-profile, ydotoold age and state) and `events` (that run's timing-log lines).
+`not_streamed`), `queue_ms` (time the dictation process spent on history),
+`settings`, `system` (load, free memory, battery, power profile, ydotoold age
+and state) and `events` (that run's timing-log lines).
 
-The record is written after the text is delivered, so it adds no wait, and a
-failed write only goes to `timing.log`. Quick looks:
-`jq -c 'select(.flags|length>0)|{ts,flags}'` for trouble, and
+It must never slow or break a dictation. After the text is sent, the hotkey
+process copies the recording and writes what it knows into `<dir>/.spool/`
+(about 1 ms), then starts a detached `speakeasy --log-history` at low priority
+(nice 10, or below normal on Windows) that computes audio levels and system
+state and appends the line (about 80 ms, which nothing waits for). The copy is
+there because Windows can't replace `last.wav` while another process has it
+open. Measured with Parakeet on the laptop: 390 ms from stop to exit with
+history on against 392 ms off. An entry the writer never processed is picked up
+by the next one; one that fails is renamed `.failed` and left. `timing.log`
+shows `history queued in N ms` and `history: history written in N ms`, and
+`-v` counts queued and failed entries. `tests/test_history.py` checks that no
+slow step runs in the dictation process and that the text and notifications
+come first.
+
+Quick looks: `jq -c 'select(.flags|length>0)|{ts,flags}'` for trouble, and
 `jq -r 'select(.raw!=.text)|[.raw,.text]|@tsv'` for what cleanup changed.
 
 ## ydotool on Ubuntu (0.1.8, not 1.x)
