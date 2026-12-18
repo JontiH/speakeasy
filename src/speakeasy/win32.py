@@ -134,6 +134,16 @@ def send_ctrl_c(pid: int) -> bool:
     return done.returncode == 0
 
 
+def enable_ctrl_c() -> None:
+    """Make this process, and so the ffmpeg it starts, react to Ctrl+C.
+
+    "Ignore Ctrl+C" is inherited by child processes. A listener started from a
+    parent that ignores it (some shells and agents do) passed that on to ffmpeg,
+    so stop() sent Ctrl+C, waited its full 5 s, and had to kill it.
+    """
+    kernel32.SetConsoleCtrlHandler(None, False)
+
+
 def detached_flags() -> int:
     """Popen creationflags for a background process with no console window."""
     return DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW

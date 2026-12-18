@@ -1,4 +1,8 @@
-"""Mic capture with ffmpeg. Start and stop happen in separate processes."""
+"""Mic capture. ffmpeg normally, started and stopped from separate processes.
+
+The Windows tray listener records in-process instead (winmm.py), because
+ffmpeg takes about 0.7 s to open the mic and the first words are lost.
+"""
 from __future__ import annotations
 
 import os
@@ -10,10 +14,20 @@ import subprocess
 import time
 from pathlib import Path
 
-from .config import PID_FILE, STATE_DIR, WAV_FILE, WINDOWS
+from .config import PID_FILE, STATE_DIR, WAV_FILE, WINDOWS, mark
 
 if WINDOWS:
-    from . import win32
+    from . import win32, winmm
+
+# Only the long-lived tray listener may record in-process; a command line run
+# would end, and the recording with it, as soon as it returned.
+_inprocess_ok = False
+_active = None  # the running winmm.Recording
+
+
+def allow_inprocess() -> None:
+    global _inprocess_ok
+    _inprocess_ok = True
 
 
 def ffmpeg_exe() -> str:
@@ -59,6 +73,8 @@ def pick_default(names: list[str], windows_default: str | None, ignore: list[str
 def input_args(audio: dict, device: str | None = None) -> list[str]:
     """ffmpeg arguments that open the configured mic."""
     backend, device = audio["backend"], device or audio["device"]
+    if backend == "winmm":  # in-process capture; ffmpeg (setup, fallback) uses DirectShow
+        backend = "dshow"
     if backend != "dshow":
         return ["-f", backend, "-i", device]
     if device == "default":  # DirectShow has no default device
@@ -68,18 +84,25 @@ def input_args(audio: dict, device: str | None = None) -> list[str]:
     return ["-f", "dshow", "-audio_buffer_size", "50", "-i", f"audio={device}"]
 
 
-def _alive(pid: int) -> bool:
+def _alive(pid: int, kind: str = "ffmpeg") -> bool:
     if WINDOWS:
-        return win32.pid_alive(pid, "ffmpeg")
+        return win32.pid_alive(pid, "python" if kind == "winmm" else "ffmpeg")
     os.kill(pid, 0)
     return True
 
 
 def recording_pid() -> int | None:
+    """The process doing the recording. For winmm that's the tray listener itself."""
+    global _active
+    if _active is not None:
+        if _active.running:
+            return os.getpid()
+        _active = None  # reached max_seconds
     try:
-        pid = int(PID_FILE.read_text().strip())
-        return pid if _alive(pid) else None
-    except (OSError, ValueError):
+        fields = PID_FILE.read_text().split()
+        pid = int(fields[0])
+        return pid if _alive(pid, fields[1] if len(fields) > 1 else "ffmpeg") else None
+    except (OSError, ValueError, IndexError):
         return None
 
 
@@ -100,10 +123,49 @@ def ended_by_itself() -> bool:
             and WAV_FILE.stat().st_size >= 1024)
 
 
+def winmm_device(audio: dict, names: list[str], windows_default: str | None) -> int:
+    """Index of the waveIn device for audio.device. Its names are cut to 31 characters."""
+    device = audio["device"]
+    if device == "default":
+        name = pick_default(names, (windows_default or "")[:31] or None, audio.get("ignore_devices", []))
+    else:
+        name = next((n for n in names if device.startswith(n) or n.startswith(device)), None)
+        if name is None:
+            raise RuntimeError(f"no recording device called {device!r}")
+    return names.index(name)
+
+
+def _start_winmm(audio: dict) -> bool:
+    """Record in this process. False if that isn't possible and ffmpeg should do it."""
+    global _active
+    if not (WINDOWS and _inprocess_ok and audio["backend"] == "winmm"):
+        return False
+    try:
+        names = winmm.devices()
+        index = winmm_device(audio, names, win32.default_capture_name())
+        recording = winmm.Recording(index, WAV_FILE, audio["max_seconds"], on_end=_winmm_ended)
+        recording.start()
+    except (OSError, RuntimeError) as exc:
+        mark(f"in-process capture failed, using ffmpeg: {exc}")
+        return False
+    _active = recording
+    PID_FILE.write_text(f"{os.getpid()} winmm")
+    mark(f"capturing from {names[index]!r}")
+    return True
+
+
+def _winmm_ended() -> None:
+    # Runs on the capture thread when it stops, or at max_seconds: other
+    # processes (the worker) learn the recording is over from the pid file.
+    PID_FILE.unlink(missing_ok=True)
+
+
 def start(cfg: dict) -> None:
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     WAV_FILE.unlink(missing_ok=True)
     audio = cfg["audio"]
+    if _start_winmm(audio):
+        return
     cmd = [
         ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-y",
         *input_args(audio),
@@ -115,13 +177,28 @@ def start(cfg: dict) -> None:
         str(WAV_FILE),
     ]
     # On Windows ffmpeg gets a console with no window, so stop() can send it Ctrl+C.
+    if WINDOWS:
+        win32.enable_ctrl_c()
     proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL,
                             creationflags=win32.CREATE_NO_WINDOW if WINDOWS else 0)
     PID_FILE.write_text(str(proc.pid))
 
 
+def _stop_winmm() -> bool:
+    global _active
+    if _active is None:
+        return False
+    recording, _active = _active, None
+    recording.stop()
+    return True
+
+
 def stop() -> None:
     """Stop ffmpeg and wait until it has finished writing the file."""
+    if _stop_winmm():
+        PID_FILE.unlink(missing_ok=True)
+        fix_wav_header(WAV_FILE)
+        return
     pid = recording_pid()
     PID_FILE.unlink(missing_ok=True)
     if pid is None:
@@ -145,6 +222,16 @@ def stop() -> None:
 
 def cancel() -> bool:
     """Stop ffmpeg and delete the recording. False if nothing was recording."""
+    if _active is not None and _active.running:
+        _stop_winmm()
+        PID_FILE.unlink(missing_ok=True)
+        for _ in range(20):
+            try:
+                WAV_FILE.unlink(missing_ok=True)
+                break
+            except PermissionError:
+                time.sleep(0.05)
+        return True
     pid = recording_pid()
     if pid is None:
         PID_FILE.unlink(missing_ok=True)

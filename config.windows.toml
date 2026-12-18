@@ -3,11 +3,14 @@
 # %APPDATA%\speakeasy\config.toml, still overrides both.
 
 [audio]
-# ffmpeg's DirectShow input. `speakeasy --setup` writes the mic's name, like
-# "Microphone (USB Audio Device)". "default" uses Windows' default recording
-# device, unless its name contains one of ignore_devices; then the first mic
-# that doesn't.
-backend = "dshow"
+# "winmm": the tray listener records in-process with Windows' waveIn API, which
+# opens the mic in about 10 ms (ffmpeg needs 0.7 s, and the first words are
+# lost). Anything the listener can't do that way, like a run from the command
+# line, falls back to ffmpeg's DirectShow input ("dshow" forces that always).
+# `speakeasy --setup` writes the mic's name, like "Microphone (USB Audio
+# Device)". "default" uses Windows' default recording device, unless its name
+# contains one of ignore_devices; then the first mic that doesn't.
+backend = "winmm"
 # Case-insensitive name fragments of mics "default" should skip. Webcam mics
 # are usually far away and pick up the room.
 ignore_devices = ["webcam", "camera"]
@@ -27,7 +30,7 @@ cancel = "<Super>apostrophe"
 #
 # Paste with Ctrl+V in terminals, editors and the opencode desktop app; type
 # everywhere else. Typing uses Unicode key events, so any character works.
-paste_in = ["windowsterminal.exe", "consolewindowclass", "code.exe", "opencode.exe"]
+paste_in = ["windowsterminal.exe", "consolewindowclass", "code.exe", "opencode.exe", "opencode-desktop.exe"]
 paste_keys = "ctrl+v"
 # ydotool_timeout_s and restart_ydotoold don't apply: Windows uses SendInput.
 #
@@ -40,3 +43,13 @@ notifications = "transient"
 # icon is often hidden in the overflow area, so this is the easiest way to
 # know it's listening. true, false, or a volume from 0 to 1 (true = 0.15).
 sounds = false
+
+[overlay]
+# A small pill on the screen of the window you're dictating into: "Recording
+# 0:07", "Transcribing...", "Cancelled". It never takes focus and clicks go
+# through it. Hidden the rest of the time.
+enabled = true
+# top-center, top-left, top-right, bottom-center, bottom-left or bottom-right.
+position = "top-center"
+# 0.3 to 1.
+opacity = 0.92

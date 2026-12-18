@@ -16,6 +16,7 @@ from .notify import notify
 def start(cfg: dict) -> None:
     notify_mod.cue("start")  # before ffmpeg opens the mic, so it isn't recorded
     recorder.start(cfg)
+    mark("capture started")
     notify("recording... (run again to stop)")
     worker.ensure_running(cfg)
 
@@ -107,7 +108,7 @@ def show_info(cfg: dict) -> None:
         print(f"faster-whisper: {version('faster-whisper')}")
         print(f"ctranslate2:    {version('ctranslate2')}")
     mic = cfg["audio"]["device"]
-    if mic == "default" and cfg["audio"]["backend"] == "dshow":
+    if mic == "default" and cfg["audio"]["backend"] in ("dshow", "winmm"):
         try:
             mic = f"default -> {recorder.input_args(cfg['audio'])[-1].removeprefix('audio=')}"
         except RuntimeError as exc:

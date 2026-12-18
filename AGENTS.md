@@ -46,7 +46,7 @@ OpenCode desktop app (`opencode.exe`, title "OpenCode").
   - `cli.py`: arguments, and the start / stop / cancel flows.
   - `config.py`: paths, loading `config.toml` plus the personal override,
     and `mark()` for the timing log.
-  - `recorder.py`: ffmpeg capture.
+  - `recorder.py`: mic capture: ffmpeg, or on Windows in-process (`winmm.py`).
   - `engines.py`: Parakeet and Whisper, model cache, `MODEL_LOCK`.
   - `streaming.py`: chunked transcription during recording.
   - `worker.py`: the background process that keeps the model loaded.
@@ -67,6 +67,8 @@ OpenCode desktop app (`opencode.exe`, title "OpenCode").
   clipboard, SendInput, focused window, file locks), `winlisten.py` (tray
   icon + RegisterHotKey, `--listen`), `config.windows.toml` (merged over
   `config.toml` on Windows), `speakeasy.cmd`, `install.cmd`/`install.ps1`.
+  `winmm.py` (waveIn capture inside the tray listener) and `overlay.py` (the
+  on-screen pill). `scripts/make_scroll_icon.py` draws the pill's icon.
 
 ## Windows
 
@@ -84,6 +86,20 @@ OpenCode desktop app (`opencode.exe`, title "OpenCode").
   process that attaches to its console (doing it in-process would interrupt
   the caller). If that fails it's killed and `recorder.fix_wav_header`
   repairs the sizes. dshow uses `-audio_buffer_size 50`.
+- Capture: with `audio.backend = "winmm"` (the Windows default) the tray
+  listener records in-process with waveIn (`winmm.py`, a capture thread
+  writing a growing 16 kHz mono WAV like ffmpeg's). It opens the mic in about
+  10 ms; ffmpeg needs about 0.7 s, and the first word was lost. Only the
+  listener may do this (`recorder.allow_inprocess()`), because a command line
+  run exits and takes the recording with it; there, and if waveIn fails
+  (logged as `in-process capture failed`), ffmpeg/dshow is used. `record.pid`
+  then reads `<listener pid> winmm`, so the worker's streamer can still tell
+  whether recording is live.
+- Ctrl+C: "ignore Ctrl+C" is inherited by child processes. A listener started
+  from a shell or agent that ignores it made ffmpeg ignore it too, so stop
+  waited its 5 s and killed it. `win32.enable_ctrl_c()` clears it at listener
+  and recorder start. After restarting the listener, `recording stopped`
+  in the timing log should be about 0.5 s (ffmpeg) or 0.02 s (winmm), not 5.0.
 - Mic: dshow has no default device. `audio.device = "default"` asks Windows
   for its default capture endpoint (`win32.default_capture_name`, Core
   Audio over COM). If that matches `audio.ignore_devices` (webcams), it
@@ -93,6 +109,14 @@ OpenCode desktop app (`opencode.exe`, title "OpenCode").
   `notifications = "normal"`. `output.sounds` (off by default: the owner
   didn't want any sound) plays a soft chime on start/stop; `true` or a
   volume from 0 to 1.
+- On-screen indicator: `overlay.py` is a click-through, no-focus, topmost
+  pill on the foreground window's monitor ("Recording m:ss", "Transcribing…",
+  "Cancelled"), owned by the listener's UI thread. A hotkey sets
+  `Listener.ui` at once (`request()`); `sync_overlay()`, run from the 300 ms
+  timer, then follows `recorder.is_recording()` and the action thread, with a
+  1.5 s grace so a start that hasn't reached the recorder yet isn't hidden.
+  `[overlay]` in `config.windows.toml`: `enabled`, `position`, `opacity`. If
+  the window can't be created the listener logs `overlay disabled` and goes on.
 - The listener and the worker keep running old code: after a Python change,
   restart the listener (`--stop-listener`, then `--setup` or start
   `pythonw -m speakeasy --listen`) as well as `--stop-worker`.
