@@ -152,7 +152,7 @@ def serve() -> None:
         return
     WORKER_SOCKET.unlink(missing_ok=True)
     srv, token = _listen()
-    streamer = Streamer(config.WAV_FILE, recorder.recording_pid, config.load, engines.recognize_samples)
+    streamer = Streamer(config.WAV_FILE, recorder.recording_key, config.load, engines.recognize_samples)
     try:
         cfg = config.load()
         mark("started")

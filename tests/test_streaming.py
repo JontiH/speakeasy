@@ -119,6 +119,24 @@ class StreamerTest(unittest.TestCase):
         self.assertEqual(s.events, ["stream error: RuntimeError: model gone"])
         self.assertIsNone(s.finish(self.wav))
 
+    def test_second_recording_from_the_same_process_streams(self):
+        # winmm records in the listener, so every recording has the same pid;
+        # only the rest of record.pid changes between them.
+        from speakeasy import recorder
+        pid_file = Path(self.dir.name) / "record.pid"
+        with mock.patch.object(recorder, "PID_FILE", pid_file), \
+                mock.patch.object(recorder, "_active", None), \
+                mock.patch.object(recorder, "_alive", lambda pid, kind="ffmpeg": pid_file.exists()):
+            s = Streamer(self.wav, recorder.recording_key, lambda: CFG, self.recognize)
+            for started in ("1", "2"):
+                pid_file.write_text(f"77 winmm {started}")
+                s.poll()
+                self.wav.write_bytes(FFMPEG_HEADER + speech(3, np.random.default_rng(8)).tobytes())
+                s.poll()
+                pid_file.unlink()  # stop pressed
+                self.assertIsNotNone(s.finish(self.wav), f"recording {started}")
+                self.wav.unlink()
+
     def test_whisper_engine_is_not_streamed(self):
         s = Streamer(self.wav, lambda: self.pid, lambda: {**CFG, "engine": "whisper"}, self.recognize)
         self.wav.write_bytes(FFMPEG_HEADER + speech(25, np.random.default_rng(5)).tobytes())

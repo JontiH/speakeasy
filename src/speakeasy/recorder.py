@@ -106,6 +106,22 @@ def recording_pid() -> int | None:
         return None
 
 
+def recording_key() -> str | None:
+    """Tells recordings apart, or None if nothing is recording.
+
+    The pid alone isn't enough: with winmm every recording has the
+    listener's pid, so the worker's streamer took the second recording for
+    the first one, which it had already finished, and never streamed again.
+    """
+    pid = recording_pid()
+    if pid is None:
+        return None
+    try:
+        return PID_FILE.read_text().strip() or str(pid)
+    except OSError:
+        return str(pid)
+
+
 def is_recording() -> bool:
     if recording_pid() is not None:
         return True
@@ -149,7 +165,7 @@ def _start_winmm(audio: dict) -> bool:
         mark(f"in-process capture failed, using ffmpeg: {exc}")
         return False
     _active = recording
-    PID_FILE.write_text(f"{os.getpid()} winmm")
+    PID_FILE.write_text(f"{os.getpid()} winmm {time.time_ns()}")
     mark(f"capturing from {names[index]!r}")
     return True
 

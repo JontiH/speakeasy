@@ -38,15 +38,15 @@ class Streamer:
     def __init__(
         self,
         wav: Path,
-        recording_pid: Callable[[], int | None],
+        recording_key: Callable[[], object | None],
         load_config: Callable[[], dict],
         recognize: Callable[[dict, np.ndarray], str],
     ):
         self.wav = wav
-        self.recording_pid = recording_pid
+        self.recording_key = recording_key
         self.load_config = load_config
         self.recognize = recognize
-        self.pid = None
+        self.key = None  # which recording the state below belongs to
         self.active = False
         self.events: list[str] = []
 
@@ -55,8 +55,8 @@ class Streamer:
         mark(message)
         self.events.append(message)
 
-    def start(self, pid: int, cfg: dict) -> None:
-        self.pid = pid
+    def start(self, key: object, cfg: dict) -> None:
+        self.key = key
         self.cfg = cfg
         self.active = cfg.get("engine") == "parakeet" and cfg["parakeet"].get("stream", True)
         self.inode = None
@@ -95,12 +95,12 @@ class Streamer:
         self.pending = np.concatenate([self.pending, np.frombuffer(data, dtype="<i2")])
 
     def poll(self) -> None:
-        pid = self.recording_pid()
-        if pid is None:
+        key = self.recording_key()
+        if key is None:
             return  # stopped or cancelled; keep the chunks for the stop request
         with MODEL_LOCK:
-            if pid != self.pid:
-                self.start(pid, self.load_config())
+            if key != self.key:
+                self.start(key, self.load_config())
             if not self.active:
                 return
             self.read_new()

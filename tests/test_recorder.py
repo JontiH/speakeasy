@@ -52,5 +52,20 @@ class RecordingPid(unittest.TestCase):
     def test_in_process_capture_names_the_listener(self):
         self.assertEqual(self.read("456 winmm"), (456, ["winmm"]))
 
+    def test_key_tells_recordings_from_one_process_apart(self):
+        keys = []
+        for content in ("456 winmm 1000", "456 winmm 2000"):
+            with tempfile.TemporaryDirectory() as d:
+                pid_file = Path(d) / "record.pid"
+                pid_file.write_text(content)
+                with mock.patch.object(recorder, "PID_FILE", pid_file), \
+                        mock.patch.object(recorder, "_active", None), \
+                        mock.patch.object(recorder, "_alive", lambda pid, kind="ffmpeg": True):
+                    keys.append(recorder.recording_key())
+        self.assertEqual(len(set(keys)), 2)
+
+    def test_three_field_pid_file_still_gives_the_pid(self):
+        self.assertEqual(self.read("456 winmm 1000"), (456, ["winmm"]))
+
     def test_dead_process_is_not_recording(self):
         self.assertEqual(self.read("456 winmm", alive=False)[0], None)
