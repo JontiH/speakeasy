@@ -96,6 +96,9 @@ class WindowsDefaults(unittest.TestCase):
         with config.DEFAULT_CONFIG.open("rb") as fh:
             base = tomllib.load(fh)
         for section, values in overlay.items():
+            if section == "overlay":  # the on-screen indicator: Windows only
+                self.assertEqual(set(values), {"enabled", "position", "opacity"})
+                continue
             self.assertIn(section, base)
             for key in values:
                 if key not in ("sounds", "ignore_devices"):  # Windows only
@@ -156,6 +159,94 @@ class Hotkeys(unittest.TestCase):
 
         self.assertEqual(winlisten.hotkey_label("<Super>slash"), "Win+/")
         self.assertEqual(winlisten.hotkey_label("<Ctrl><Alt>space"), "Ctrl+Alt+space")
+
+
+class FakeOverlay:
+    def __init__(self):
+        self.shown = None
+
+    def show(self, state, text):
+        self.shown = (state, text)
+
+    def hide(self):
+        self.shown = None
+
+
+@unittest.skipUnless(WINDOWS, "Windows only")
+class OverlayState(unittest.TestCase):
+    """What the on-screen indicator says, without opening a window."""
+
+    def setUp(self):
+        import queue
+
+        from speakeasy import winlisten
+
+        self.winlisten = winlisten
+        self.listener = object.__new__(winlisten.Listener)
+        self.listener.overlay = FakeOverlay()
+        self.listener.actions = queue.Queue()
+        self.listener.running = None
+        self.listener.state = ""
+        self.listener.ui = ""
+        self.listener.ui_since = self.listener.rec_started = self.listener.hide_at = 0.0
+        self.listener.refresh_state = self.listener.sync_overlay  # skip the tray icon
+        self.recording = False
+        self.clock = 1000.0
+        patches = [mock.patch.object(winlisten.recorder, "is_recording", lambda: self.recording),
+                   mock.patch.object(winlisten.time, "monotonic", lambda: self.clock)]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def finish_actions(self):
+        while not self.listener.actions.empty():
+            self.listener.actions.get()
+
+    def test_start_shows_recording_at_once_with_a_timer(self):
+        self.listener.request("toggle")
+        self.assertEqual(self.listener.overlay.shown, ("recording", "Recording  0:00"))
+        self.finish_actions()
+        self.recording = True
+        self.clock += 65.5
+        self.listener.sync_overlay()
+        self.assertEqual(self.listener.overlay.shown, ("recording", "Recording  1:05"))
+
+    def test_stop_shows_transcribing_until_the_action_ends(self):
+        self.recording = True
+        self.listener.ui = "recording"
+        self.listener.request("toggle")
+        self.assertEqual(self.listener.overlay.shown, ("transcribing", "Transcribing\u2026"))
+        self.recording = False
+        self.listener.running = "toggle"
+        self.finish_actions()
+        self.clock += 10
+        self.listener.sync_overlay()
+        self.assertEqual(self.listener.overlay.shown[0], "transcribing")
+        self.listener.running = None
+        self.listener.sync_overlay()
+        self.assertIsNone(self.listener.overlay.shown)
+
+    def test_cancel_flashes_then_hides(self):
+        self.recording = True
+        self.listener.ui = "recording"
+        self.listener.request("cancel")
+        self.assertEqual(self.listener.overlay.shown, ("cancelled", "Cancelled"))
+        self.finish_actions()
+        self.recording = False
+        self.clock += 2
+        self.listener.sync_overlay()
+        self.assertIsNone(self.listener.overlay.shown)
+
+    def test_cancel_with_nothing_recording_shows_nothing(self):
+        self.listener.request("cancel")
+        self.assertIsNone(self.listener.overlay.shown)
+
+    def test_failed_start_does_not_leave_it_stuck(self):
+        self.listener.request("toggle")
+        self.finish_actions()  # the action ran and the recorder never started
+        self.clock += 2
+        self.listener.sync_overlay()
+        self.assertIsNone(self.listener.overlay.shown)
 
 
 class WorkerTransport(unittest.TestCase):

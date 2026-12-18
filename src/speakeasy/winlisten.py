@@ -23,7 +23,7 @@ import time
 import traceback
 from ctypes import wintypes
 
-from . import cli, config, notify as notify_mod, recorder, win32, worker
+from . import cli, config, notify as notify_mod, overlay, recorder, win32, worker
 from .config import LISTENER_LOCK, LISTENER_LOG, USER_CONFIG, mark
 
 user32, kernel32 = win32.user32, win32.kernel32
@@ -187,6 +187,14 @@ class Listener:
         self._wndproc = WNDPROC(self._on_message)  # must outlive the window
         self.taskbar_created = user32.RegisterWindowMessageW("TaskbarCreated")
         self.hwnd = None
+        # What the on-screen indicator shows: "", "recording", "transcribing"
+        # or "cancelled". A hotkey sets it at once; sync_overlay() then follows
+        # the recorder and the action thread, so it can't stay stuck.
+        self.overlay: overlay.Overlay | None = None
+        self.ui = ""
+        self.ui_since = 0.0
+        self.rec_started = 0.0
+        self.hide_at = 0.0
 
     # --- window and tray ---
 
@@ -199,6 +207,65 @@ class Listener:
         self.hwnd = user32.CreateWindowExW(0, WINDOW_CLASS, "Speakeasy", 0, 0, 0, 0, 0, None, None, hinst, None)
         if not self.hwnd:
             raise OSError(f"CreateWindowExW failed ({ctypes.get_last_error()})")
+        self.create_overlay()
+
+    def create_overlay(self) -> None:
+        opts = self.cfg.get("overlay", {})
+        if not opts.get("enabled", False):
+            return
+        try:
+            candidate = overlay.Overlay(opts.get("position", "top-center"), opts.get("opacity", 0.92))
+            candidate.create()
+            self.overlay = candidate
+        except Exception as exc:  # the indicator is optional; dictation must still work
+            mark(f"overlay disabled: {type(exc).__name__}: {exc}")
+            traceback.print_exc()
+
+    def request(self, action: str) -> None:
+        """A hotkey or menu choice: show its effect now, then queue it."""
+        now = time.monotonic()
+        recording = recorder.is_recording() or self.ui == "recording"
+        if action == "toggle":
+            # In-process capture (winmm) starts in about 10 ms, so "Recording"
+            # is true as soon as the key is pressed.
+            self.ui = "transcribing" if recording else "recording"
+            if not recording:
+                self.rec_started = now
+            self.ui_since = now
+        elif action == "cancel" and recording:
+            self.ui, self.ui_since, self.hide_at = "cancelled", now, now + 1.2
+        self.actions.put(action)
+        self.refresh_state()
+
+    def sync_overlay(self) -> None:
+        if self.overlay is None:
+            return
+        now = time.monotonic()
+        busy = self.running is not None or not self.actions.empty()
+        # A hotkey's effect isn't visible on the recorder until the action
+        # thread has run, so give it a moment before believing "nothing's happening".
+        settled = now - self.ui_since > 1.5
+        if self.ui == "cancelled":
+            if now >= self.hide_at:
+                self.ui = ""
+        elif self.ui == "transcribing":
+            if not busy and settled:
+                self.ui = ""
+        elif recorder.is_recording():
+            if self.ui != "recording":
+                self.ui, self.ui_since, self.rec_started = "recording", now, now
+        elif self.ui == "recording" and not busy and settled:
+            self.ui = ""
+
+        if self.ui == "recording":
+            seconds = int(now - self.rec_started)
+            self.overlay.show("recording", f"Recording  {seconds // 60}:{seconds % 60:02d}")
+        elif self.ui == "transcribing":
+            self.overlay.show("transcribing", "Transcribing\u2026")
+        elif self.ui == "cancelled":
+            self.overlay.show("cancelled", "Cancelled")
+        else:
+            self.overlay.hide()
 
     def _nid(self, flags: int) -> NOTIFYICONDATAW:
         return NOTIFYICONDATAW(cbSize=ctypes.sizeof(NOTIFYICONDATAW), hWnd=self.hwnd, uID=1, uFlags=flags,
@@ -243,6 +310,7 @@ class Listener:
             elif state == "recording":
                 self.tip = "Speakeasy: recording"
             self.update_icon()
+        self.sync_overlay()
 
     # --- hotkeys ---
 
@@ -296,8 +364,7 @@ class Listener:
     def _on_message(self, hwnd, msg, wparam, lparam):
         try:
             if msg == WM_HOTKEY:
-                self.actions.put("toggle" if wparam == HOTKEY_TOGGLE else "cancel")
-                self.refresh_state()
+                self.request("toggle" if wparam == HOTKEY_TOGGLE else "cancel")
                 return 0
             if msg == WM_TIMER:
                 self.refresh_state()
@@ -315,6 +382,8 @@ class Listener:
                 user32.DestroyWindow(hwnd)
                 return 0
             if msg == WM_DESTROY:
+                if self.overlay is not None:
+                    self.overlay.destroy()
                 nid = self._nid(0)
                 shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(nid))
                 user32.UnregisterHotKey(hwnd, HOTKEY_TOGGLE)
@@ -351,9 +420,9 @@ class Listener:
 
     def on_command(self, cmd: int) -> None:
         if cmd == CMD_TOGGLE:
-            self.actions.put("toggle")
+            self.request("toggle")
         elif cmd == CMD_CANCEL:
-            self.actions.put("cancel")
+            self.request("cancel")
         elif cmd == CMD_CONFIG:
             if not USER_CONFIG.exists():
                 USER_CONFIG.parent.mkdir(parents=True, exist_ok=True)
@@ -403,7 +472,7 @@ def run() -> None:
         listener.balloon("Hotkeys not set: " + "; ".join(problems)
                          + ". Change [hotkeys] in your config and re-run --setup.", True)
     threading.Thread(target=listener.run_actions, daemon=True).start()
-    user32.SetTimer(listener.hwnd, TIMER_ID, 300, None)
+    user32.SetTimer(listener.hwnd, TIMER_ID, 100, None)
     try:
         listener.loop()
     finally:
