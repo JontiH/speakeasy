@@ -31,3 +31,26 @@ class EndedByItself(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RecordingPid(unittest.TestCase):
+    """The worker reads record.pid to know a recording is live, so it can stream it."""
+
+    def read(self, content, alive=True):
+        with tempfile.TemporaryDirectory() as d:
+            pid_file = Path(d) / "record.pid"
+            pid_file.write_text(content)
+            seen = []
+            with mock.patch.object(recorder, "PID_FILE", pid_file), \
+                    mock.patch.object(recorder, "_active", None), \
+                    mock.patch.object(recorder, "_alive", lambda pid, kind="ffmpeg": seen.append(kind) or alive):
+                return recorder.recording_pid(), seen
+
+    def test_ffmpeg_pid(self):
+        self.assertEqual(self.read("123"), (123, ["ffmpeg"]))
+
+    def test_in_process_capture_names_the_listener(self):
+        self.assertEqual(self.read("456 winmm"), (456, ["winmm"]))
+
+    def test_dead_process_is_not_recording(self):
+        self.assertEqual(self.read("456 winmm", alive=False)[0], None)
