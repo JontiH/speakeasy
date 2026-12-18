@@ -63,8 +63,12 @@ Windows has no built-in way to run a command from a hotkey, so Speakeasy
 runs a small tray icon (`speakeasy.cmd --listen`, about 30 MB) that owns the
 hotkeys. It's a dot in the notification area, maybe behind the ^ arrow:
 grey when idle, red while recording, amber while transcribing. Click it for
-a menu. Set `output.sounds = true` for a soft chime when recording starts
-and stops. Errors pop up as notifications.
+a menu. A small pill appears at the top of the screen you're working on while
+Speakeasy is active ("Recording 0:07", "Transcribing...", "Cancelled"); it
+never takes focus and clicks pass through it. Move or turn it off with
+`[overlay]` in your config (`enabled`, `position`, `opacity`). Set
+`output.sounds = true` for a soft chime when recording starts and stops.
+Errors pop up as notifications.
 
 With `audio.device = "default"`, Speakeasy uses Windows' default recording
 device, but skips webcam mics (`audio.ignore_devices`) for the next mic in
@@ -143,9 +147,12 @@ Things you're likely to change:
   pasted with Ctrl+Shift+V; elsewhere it's typed with ydotool. Enter is
   pressed only in windows listed in `output.enter_only_in`.
 - **Windows:** the same flow and engines, with Windows APIs in place of
-  the Linux tools. ffmpeg records through DirectShow and is stopped with
-  Ctrl+C sent to its hidden console, so it closes the WAV properly. The
-  tray listener registers the hotkeys. Text is pasted with Ctrl+V in
+  the Linux tools. The tray listener registers the hotkeys and records
+  the mic itself with the waveIn API, which opens it in about 10 ms. (ffmpeg
+  needs 0.7 s, which cut off the first word.) Without the listener, or if
+  waveIn can't open the mic, ffmpeg records through DirectShow and is
+  stopped with Ctrl+C sent to its hidden console, so it closes the WAV
+  properly. Text is pasted with Ctrl+V in
   Windows Terminal, consoles, VS Code and the opencode desktop app, and
   typed as Unicode key events elsewhere. Window titles and program names
   (like `windowsterminal.exe`) decide where Enter is pressed. Windows
