@@ -100,7 +100,29 @@ class WindowsDefaults(unittest.TestCase):
             for key in values:
                 if key not in ("sounds", "ignore_devices"):  # Windows only
                     self.assertIn(key, base[section], f"{section}.{key}")
-        self.assertEqual(overlay["audio"]["backend"], "dshow")
+        self.assertEqual(overlay["audio"]["backend"], "winmm")
+
+
+class WinmmDevice(unittest.TestCase):
+    NAMES = ["Microphone (HD Pro Webcam C920)", "Microphone (USB Advanced Audio "]
+
+    def test_default_follows_windows_but_skips_webcams(self):
+        audio = {"device": "default", "ignore_devices": ["webcam", "camera"]}
+        usb = "Microphone (USB Advanced Audio Device)"
+        self.assertEqual(recorder.winmm_device(audio, self.NAMES, usb), 1)
+        self.assertEqual(recorder.winmm_device(audio, self.NAMES, "Microphone (HD Pro Webcam C920)"), 1)
+
+    def test_named_device_matches_its_shortened_name(self):
+        audio = {"device": "Microphone (USB Advanced Audio Device)"}
+        self.assertEqual(recorder.winmm_device(audio, self.NAMES, None), 1)
+
+    def test_unknown_device_raises_so_ffmpeg_takes_over(self):
+        with self.assertRaises(RuntimeError):
+            recorder.winmm_device({"device": "Nope"}, self.NAMES, None)
+
+    def test_winmm_uses_directshow_arguments_for_ffmpeg(self):
+        args = recorder.input_args({"backend": "winmm", "device": "Microphone (USB)"})
+        self.assertEqual(args[:2], ["-f", "dshow"])
 
 
 @unittest.skipUnless(WINDOWS, "Windows only")
