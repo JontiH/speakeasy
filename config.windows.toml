@@ -27,7 +27,7 @@ cancel = "<Super>apostrophe"
 #
 # Paste with Ctrl+V in terminals, editors and the opencode desktop app; type
 # everywhere else. Typing uses Unicode key events, so any character works.
-paste_in = ["windowsterminal.exe", "consolewindowclass", "code.exe", "opencode.exe"]
+paste_in = ["windowsterminal.exe", "consolewindowclass", "code.exe", "opencode.exe", "opencode-desktop.exe"]
 paste_keys = "ctrl+v"
 # ydotool_timeout_s and restart_ydotoold don't apply: Windows uses SendInput.
 #
