@@ -384,6 +384,7 @@ def _log_to_file() -> None:
 
 def run() -> None:
     _log_to_file()
+    win32.enable_ctrl_c()
     config.set_role("listener: ")
     lock = worker.take_lock(LISTENER_LOCK)
     if lock is None:

@@ -115,6 +115,8 @@ def start(cfg: dict) -> None:
         str(WAV_FILE),
     ]
     # On Windows ffmpeg gets a console with no window, so stop() can send it Ctrl+C.
+    if WINDOWS:
+        win32.enable_ctrl_c()
     proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL,
                             creationflags=win32.CREATE_NO_WINDOW if WINDOWS else 0)
     PID_FILE.write_text(str(proc.pid))
